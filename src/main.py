@@ -54,7 +54,7 @@ def run_hedge_fund(
     model_provider: str = "OpenAI",
 ):
     # Start progress tracking
-    progress.start()
+    # progress.start()
 
     try:
         # Build workflow (default to all analysts when none provided)
