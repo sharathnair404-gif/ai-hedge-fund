@@ -83,5 +83,10 @@
     "display_name": "Azure Open AI Deployment",
     "model_name": "",
     "provider": "Azure OpenAI"
+  },
+    {
+    "display_name": "Gemma 27B",
+    "model_name": "gemma-3-27b-it",
+    "provider": "Google"
   }
 ]

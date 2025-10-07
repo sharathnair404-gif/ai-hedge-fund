@@ -17,9 +17,11 @@ from src.cli.input import (
 )
 
 import argparse
+import os
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 import json
+import time
 
 # Load environment variables from .env file
 load_dotenv()
@@ -97,6 +99,31 @@ def start(state: AgentState):
     return state
 
 
+def delay_node(state: AgentState):
+    """Introduce a configurable delay to respect downstream rate limits."""
+    default_delay = 15.0
+    raw_value = os.getenv("AI_HEDGE_FUND_DELAY_SECONDS", "").strip()
+    try:
+        delay_seconds = float(raw_value) if raw_value else default_delay
+    except ValueError:
+        print(
+            f"{Fore.YELLOW}Invalid AI_HEDGE_FUND_DELAY_SECONDS='{raw_value}'. "
+            f"Falling back to {default_delay} seconds.{Style.RESET_ALL}"
+        )
+        delay_seconds = default_delay
+
+    if delay_seconds <= 0:
+        return state
+
+    progress.update_status("delay_node", None, f"Cooling down for {delay_seconds:.1f}s")
+    print(
+        f"{Fore.YELLOW}Pausing for {delay_seconds:.1f} seconds to respect API rate limits..."
+        f"{Style.RESET_ALL}"
+    )
+    time.sleep(delay_seconds)
+    return state
+
+
 def create_workflow(selected_analysts=None):
     """Create the workflow with selected analysts."""
     workflow = StateGraph(AgentState)
@@ -116,6 +143,7 @@ def create_workflow(selected_analysts=None):
 
     # Always add risk and portfolio management
     workflow.add_node("risk_management_agent", risk_management_agent)
+    workflow.add_node("delay_node", delay_node)
     workflow.add_node("portfolio_manager", portfolio_management_agent)
 
     # Connect selected analysts to risk management
@@ -123,7 +151,8 @@ def create_workflow(selected_analysts=None):
         node_name = analyst_nodes[analyst_key][0]
         workflow.add_edge(node_name, "risk_management_agent")
 
-    workflow.add_edge("risk_management_agent", "portfolio_manager")
+    workflow.add_edge("risk_management_agent", "delay_node")
+    workflow.add_edge("delay_node", "portfolio_manager")
     workflow.add_edge("portfolio_manager", END)
 
     workflow.set_entry_point("start_node")

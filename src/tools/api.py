@@ -135,8 +135,11 @@ def search_line_items(
     limit: int = 10,
     api_key: str = None,
 ) -> list[LineItem]:
-    """Fetch line items from API."""
-    # If not in cache or insufficient data, fetch from API
+    """Fetch line items from API with shared caching."""
+    cache_key = f"{ticker}_{period}_{end_date}_{limit}_{'_'.join(sorted(line_items))}"
+    if cached := _cache.get_line_items(cache_key):
+        return [LineItem(**item) for item in cached]
+
     headers = {}
     financial_api_key = api_key or os.environ.get("FINANCIAL_DATASETS_API_KEY")
     if financial_api_key:
@@ -160,7 +163,8 @@ def search_line_items(
     if not search_results:
         return []
 
-    # Cache the results
+    payload = [item.model_dump() for item in search_results]
+    _cache.set_line_items(cache_key, payload)
     return search_results[:limit]
 
 
