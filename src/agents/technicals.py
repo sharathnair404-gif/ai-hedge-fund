@@ -1,531 +1,322 @@
-import math
-
-from langchain_core.messages import HumanMessage
-
-from src.graph.state import AgentState, show_agent_reasoning
-from src.utils.api_key import get_api_key_from_state
 import json
 import pandas as pd
 import numpy as np
+from datetime import datetime
+from dateutil.relativedelta import relativedelta
 
+from langchain_core.messages import HumanMessage
+from src.graph.state import AgentState, show_agent_reasoning
+from src.utils.api_key import get_api_key_from_state
 from src.tools.api import get_prices, prices_to_df
 from src.utils.progress import progress
 
+# =============================================
+# Helper & Utility Functions
+# =============================================
 
-def safe_float(value, default=0.0):
-    """
-    Safely convert a value to float, handling NaN cases
-    
-    Args:
-        value: The value to convert (can be pandas scalar, numpy value, etc.)
-        default: Default value to return if the input is NaN or invalid
-    
-    Returns:
-        float: The converted value or default if NaN/invalid
-    """
+def _safe_division(numerator, denominator, default=0.0):
+    """Safely divide, returning a default value on error (e.g., division by zero)."""
+    if numerator is None or denominator is None:
+        return default
     try:
-        if pd.isna(value) or np.isnan(value):
+        result = numerator / denominator
+        if isinstance(result, pd.Series):
+            return result.replace([np.inf, -np.inf], default).fillna(default)
+        if np.isinf(result) or np.isnan(result):
             return default
-        return float(value)
-    except (ValueError, TypeError, OverflowError):
+        return result
+    except (ValueError, TypeError, ZeroDivisionError):
         return default
 
+def _percentile_rank(values: pd.Series, score: float) -> float:
+    """Return percentile ranking (0-100) matching scipy.stats.percentileofscore(kind='rank')."""
+    if values is None:
+        return 50.0
+    arr = pd.Series(values).dropna().to_numpy()
+    if arr.size == 0 or score is None or pd.isna(score):
+        return 50.0
+    count = arr.size
+    less = np.sum(arr < score)
+    equal = np.sum(arr == score)
+    percentile = (less + 0.5 * equal) / count * 100
+    return float(percentile)
 
-##### Technical Analyst #####
+def _normalize_to_score(series: pd.Series, lookback: int = 252) -> float:
+    """
+    Normalizes the latest value of a series to a score from -1.0 to 1.0
+    based on its percentile rank over a lookback period.
+    """
+    if series is None or len(series.dropna()) < 20:
+        return 0.0
+
+    history = series.tail(lookback).dropna()
+    if history.empty:
+        return 0.0
+    latest_value = history.iloc[-1]
+    
+    percentile = _percentile_rank(history, latest_value)
+    
+    score = (percentile - 50) / 50.0
+    return score
+
+# =============================================
+# Technical Indicator Calculations
+# =============================================
+
+def _add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Adds a comprehensive set of technical indicators to the prices DataFrame."""
+    # Adjusted EMAs for a shorter horizon
+    df['ema_10'] = df['close'].ewm(span=10, adjust=False).mean()
+    df['ema_20'] = df['close'].ewm(span=20, adjust=False).mean()
+    df['ema_50'] = df['close'].ewm(span=50, adjust=False).mean()
+
+    # MACD
+    df['macd_line'] = df['close'].ewm(span=12, adjust=False).mean() - df['close'].ewm(span=26, adjust=False).mean()
+    df['macd_signal'] = df['macd_line'].ewm(span=9, adjust=False).mean()
+    df['macd_hist'] = df['macd_line'] - df['macd_signal']
+
+    # Corrected RSI with zero-loss edge case handling
+    delta = df['close'].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.rolling(14).mean()
+    avg_loss = loss.rolling(14).mean()
+    rs = avg_gain / avg_loss
+    df['rsi'] = 100 - (100 / (1 + rs))
+    df.loc[avg_loss == 0, 'rsi'] = 100
+    df.loc[(avg_gain == 0) & (avg_loss == 0), 'rsi'] = 50
+
+    # Bollinger Bands with capping
+    df['bb_mid'] = df['close'].rolling(window=20).mean()
+    std_dev = df['close'].rolling(window=20).std()
+    df['bb_upper'] = df['bb_mid'] + (std_dev * 2)
+    df['bb_lower'] = df['bb_mid'] - (std_dev * 2)
+    bb_width = _safe_division(df['bb_upper'] - df['bb_lower'], df['bb_mid'])
+    df['bb_width'] = np.clip(bb_width, 0, np.nanpercentile(bb_width.dropna(), 99))
+    bb_percent = _safe_division(df['close'] - df['bb_lower'], df['bb_upper'] - df['bb_lower'])
+    df['bb_percent'] = np.clip(bb_percent, 0, 1)
+    
+    # Proper Wilder's ADX
+    up = df['high'].diff()
+    down = -df['low'].diff()
+    dm_plus = np.where((up > down) & (up > 0), up, 0.0)
+    dm_minus = np.where((down > up) & (down > 0), down, 0.0)
+    tr = pd.concat([
+        df['high'] - df['low'],
+        (df['high'] - df['close'].shift()).abs(),
+        (df['low'] - df['close'].shift()).abs()
+    ], axis=1).max(axis=1)
+
+    n = 14
+    tr_s = tr.ewm(alpha=1/n, adjust=False).mean()
+    dmp_s = pd.Series(dm_plus, index=df.index).ewm(alpha=1/n, adjust=False).mean()
+    dmm_s = pd.Series(dm_minus, index=df.index).ewm(alpha=1/n, adjust=False).mean()
+
+    di_plus = 100 * _safe_division(dmp_s, tr_s)
+    di_minus = 100 * _safe_division(dmm_s, tr_s)
+    dx = 100 * _safe_division(abs(di_plus - di_minus), (di_plus + di_minus))
+    df['adx'] = dx.ewm(alpha=1/n, adjust=False).mean()
+    
+    # ATR (relies on TR from ADX calculation)
+    df['atr'] = tr_s
+    df['atr_percent'] = _safe_division(df['atr'], df['close'])
+
+    return df
+
+# =============================================
+# Regime Detection
+# =============================================
+
+def detect_market_regime(df: pd.DataFrame) -> dict:
+    """Identifies the current market regime based on trend and volatility."""
+    latest = df.iloc[-1]
+    
+    is_trending_up = latest['ema_10'] > latest['ema_20'] > latest['ema_50']
+    is_trending_down = latest['ema_10'] < latest['ema_20'] < latest['ema_50']
+    
+    volatility_percentile = _percentile_rank(df['atr_percent'].dropna(), latest['atr_percent'])
+    
+    regime = "Sideways"
+    if is_trending_up:
+        regime = "Bull Trend"
+    elif is_trending_down:
+        regime = "Bear Trend"
+        
+    volatility = "Low"
+    if volatility_percentile > 75:
+        volatility = "High"
+    elif volatility_percentile > 25:
+        volatility = "Normal"
+        
+    return {
+        "trend_regime": regime,
+        "volatility_regime": volatility,
+        "adx": latest['adx']
+    }
+
+# =============================================
+# Strategy Scoring Functions (Horizon Aligned)
+# =============================================
+
+def calculate_trend_score(df: pd.DataFrame) -> dict:
+    """Scores trend strength using MACD histogram."""
+    score = _normalize_to_score(df['macd_hist'], lookback=63)
+    metrics = {
+        "ema_10_vs_50_ratio": _safe_division(df.iloc[-1]['ema_10'], df.iloc[-1]['ema_50']),
+        "macd_histogram": df.iloc[-1]['macd_hist']
+    }
+    return {"score": score, "metrics": metrics}
+
+def calculate_reversion_score(df: pd.DataFrame) -> dict:
+    """Scores mean reversion potential using RSI and Bollinger Bands."""
+    score = -1 * _normalize_to_score(df['bb_percent'], lookback=63)
+    metrics = {
+        "bollinger_band_percent": df.iloc[-1]['bb_percent'],
+        "rsi_14": df.iloc[-1]['rsi']
+    }
+    return {"score": score, "metrics": metrics}
+
+def calculate_momentum_score(df: pd.DataFrame) -> dict:
+    """Scores short-term momentum over 5/10/20 days."""
+    r = df["close"].pct_change()
+    mom_5 = r.rolling(5).sum()
+    mom_10 = r.rolling(10).sum()
+    mom_20 = r.rolling(20).sum()
+    
+    momentum_series = (0.5 * mom_5 + 0.3 * mom_10 + 0.2 * mom_20)
+    score = _normalize_to_score(momentum_series, lookback=63)
+    
+    volume_ma = df["volume"].rolling(21).mean()
+    volume_confirmation = df["volume"].iloc[-1] > volume_ma.iloc[-1]
+    
+    metrics = {
+        "momentum_score_raw": momentum_series.iloc[-1],
+        "volume_confirmation": bool(volume_confirmation)
+    }
+    return {"score": score if volume_confirmation else score * 0.5, "metrics": metrics}
+
+def calculate_volatility_score(df: pd.DataFrame) -> dict:
+    """Scores volatility, incorporating gap risk."""
+    overnight_ret = _safe_division(df["open"], df["close"].shift(1)) - 1
+    gap_vol = overnight_ret.rolling(21).std()
+    
+    score = -1 * _normalize_to_score(df['bb_width'], lookback=63)
+    metrics = {
+        "bollinger_band_width": df.iloc[-1]['bb_width'],
+        "atr_percent": df.iloc[-1]['atr_percent'],
+        "gap_risk_stdev": gap_vol.iloc[-1]
+    }
+    return {"score": score, "metrics": metrics}
+
+# =============================================
+# Main Agent Logic
+# =============================================
+
 def technical_analyst_agent(state: AgentState, agent_id: str = "technical_analyst_agent"):
-    """
-    Sophisticated technical analysis system that combines multiple trading strategies for multiple tickers:
-    1. Trend Following
-    2. Mean Reversion
-    3. Momentum
-    4. Volatility Analysis
-    5. Statistical Arbitrage Signals
-    """
     data = state["data"]
-    start_date = data["start_date"]
-    end_date = data["end_date"]
-    tickers = data["tickers"]
     api_key = get_api_key_from_state(state, "FINANCIAL_DATASETS_API_KEY")
-    # Initialize analysis for each ticker
     technical_analysis = {}
 
-    for ticker in tickers:
-        progress.update_status(agent_id, ticker, "Analyzing price data")
+    end_date_str = data["end_date"]
+    end_date_obj = datetime.strptime(end_date_str, "%Y-%m-%d")
+    start_date_obj = end_date_obj - relativedelta(months=12)
+    start_date_str = start_date_obj.strftime("%Y-%m-%d")
 
-        # Get the historical price data
+    for ticker in data["tickers"]:
+        progress.update_status(agent_id, ticker, "Fetching and preparing data")
+        
         prices = get_prices(
-            ticker=ticker,
-            start_date=start_date,
-            end_date=end_date,
-            api_key=api_key,
+            ticker=ticker, start_date=start_date_str, end_date=end_date_str, api_key=api_key
         )
 
-        if not prices:
-            progress.update_status(agent_id, ticker, "Failed: No price data found")
+        if not prices or len(prices) < 200:
+            progress.update_status(agent_id, ticker, "Failed: Insufficient price data")
             continue
 
-        # Convert prices to a DataFrame
         prices_df = prices_to_df(prices)
+        prices_df_with_indicators = _add_indicators(prices_df)
 
-        progress.update_status(agent_id, ticker, "Calculating trend signals")
-        trend_signals = calculate_trend_signals(prices_df)
+        if len(prices_df_with_indicators) < 63:
+             progress.update_status(agent_id, ticker, "Failed: Not enough data for scoring")
+             continue
 
-        progress.update_status(agent_id, ticker, "Calculating mean reversion")
-        mean_reversion_signals = calculate_mean_reversion_signals(prices_df)
+        progress.update_status(agent_id, ticker, "Detecting market regime")
+        regime = detect_market_regime(prices_df_with_indicators)
 
-        progress.update_status(agent_id, ticker, "Calculating momentum")
-        momentum_signals = calculate_momentum_signals(prices_df)
+        # Stricter, regime-aware weights with ADX gate
+        weights = { "trend": 0.3, "reversion": 0.5, "momentum": 0.2, "volatility": 0.0 }
+        if "Trend" in regime["trend_regime"] and regime.get('adx', 0) >= 20:
+             weights = { "trend": 0.6, "reversion": 0.1, "momentum": 0.3, "volatility": 0.0 }
+        elif "Sideways" in regime["trend_regime"] and "High" in regime["volatility_regime"]:
+            weights = { "trend": 0.1, "reversion": 0.7, "momentum": 0.1, "volatility": 0.1 }
+        
+        progress.update_status(agent_id, ticker, f"Regime: {regime['trend_regime']} / {regime['volatility_regime']}")
 
-        progress.update_status(agent_id, ticker, "Analyzing volatility")
-        volatility_signals = calculate_volatility_signals(prices_df)
-
-        progress.update_status(agent_id, ticker, "Statistical analysis")
-        stat_arb_signals = calculate_stat_arb_signals(prices_df)
-
-        # Combine all signals using a weighted ensemble approach
-        strategy_weights = {
-            "trend": 0.25,
-            "mean_reversion": 0.20,
-            "momentum": 0.25,
-            "volatility": 0.15,
-            "stat_arb": 0.15,
-        }
-
-        progress.update_status(agent_id, ticker, "Combining signals")
-        combined_signal = weighted_signal_combination(
-            {
-                "trend": trend_signals,
-                "mean_reversion": mean_reversion_signals,
-                "momentum": momentum_signals,
-                "volatility": volatility_signals,
-                "stat_arb": stat_arb_signals,
-            },
-            strategy_weights,
+        # Calculate scores
+        trend = calculate_trend_score(prices_df_with_indicators)
+        reversion = calculate_reversion_score(prices_df_with_indicators)
+        momentum = calculate_momentum_score(prices_df_with_indicators)
+        volatility = calculate_volatility_score(prices_df_with_indicators)
+        
+        final_score = (
+            trend['score'] * weights['trend'] +
+            reversion['score'] * weights['reversion'] +
+            momentum['score'] * weights['momentum'] +
+            volatility['score'] * weights['volatility']
         )
+        
+        scaled_score = round(max(0, min(100, 50 + (final_score * 50))), 1)
+        signal = "neutral"
+        if scaled_score >= 70:
+            signal = "bullish"
+        elif scaled_score <= 30:
+            signal = "bearish"
+        confidence = int(abs(scaled_score - 50) / 50 * 100)
 
-        # Generate detailed analysis report for this ticker
-        technical_analysis[ticker] = {
-            "signal": combined_signal["signal"],
-            "confidence": round(combined_signal["confidence"] * 100),
-            "reasoning": {
-                "trend_following": {
-                    "signal": trend_signals["signal"],
-                    "confidence": round(trend_signals["confidence"] * 100),
-                    "metrics": normalize_pandas(trend_signals["metrics"]),
-                },
-                "mean_reversion": {
-                    "signal": mean_reversion_signals["signal"],
-                    "confidence": round(mean_reversion_signals["confidence"] * 100),
-                    "metrics": normalize_pandas(mean_reversion_signals["metrics"]),
-                },
-                "momentum": {
-                    "signal": momentum_signals["signal"],
-                    "confidence": round(momentum_signals["confidence"] * 100),
-                    "metrics": normalize_pandas(momentum_signals["metrics"]),
-                },
-                "volatility": {
-                    "signal": volatility_signals["signal"],
-                    "confidence": round(volatility_signals["confidence"] * 100),
-                    "metrics": normalize_pandas(volatility_signals["metrics"]),
-                },
-                "statistical_arbitrage": {
-                    "signal": stat_arb_signals["signal"],
-                    "confidence": round(stat_arb_signals["confidence"] * 100),
-                    "metrics": normalize_pandas(stat_arb_signals["metrics"]),
-                },
-            },
+        # Hard gates for bad entries
+        latest = prices_df_with_indicators.iloc[-1]
+        overbought = (latest['rsi'] > 80) and (latest['bb_percent'] > 0.95)
+        oversold = (latest['rsi'] < 20) and (latest['bb_percent'] < 0.05)
+        if signal == "bullish" and overbought:
+            signal, confidence = "neutral", min(confidence, 40)
+        if signal == "bearish" and oversold:
+            signal, confidence = "neutral", min(confidence, 40)
+        
+        latest_atr = prices_df_with_indicators['atr'].iloc[-1]
+        execution_hints = {
+            "holding_period_days": 10,
+            "stop_atr_mult": 1.5,
+            "target_atr_mult": 2.0,
+            "atr": float(latest_atr),
+            "atr_percent": _safe_division(latest_atr, latest['close'])
         }
-        progress.update_status(agent_id, ticker, "Done", analysis=json.dumps(technical_analysis, indent=4))
 
-    # Create the technical analyst message
-    message = HumanMessage(
-        content=json.dumps(technical_analysis),
-        name=agent_id,
-    )
+        technical_analysis[ticker] = {
+            "signal": signal,
+            "confidence": confidence,
+            "score": scaled_score,
+            "reasoning": {
+                "market_regime": regime,
+                "strategy_weights": weights,
+                "trend_analysis": trend,
+                "mean_reversion_analysis": reversion,
+                "momentum_analysis": momentum,
+                "volatility_analysis": volatility,
+            },
+            "execution": execution_hints,
+            "meta": {
+                "timeframe": "1D",
+                "asof": prices_df_with_indicators.index[-1].strftime("%Y-%m-%d")
+            }
+        }
+        progress.update_status(agent_id, ticker, f"Done - Score: {scaled_score} ({signal})")
+
+    message = HumanMessage(content=json.dumps(technical_analysis), name=agent_id)
 
     if state["metadata"]["show_reasoning"]:
         show_agent_reasoning(technical_analysis, "Technical Analyst")
 
-    # Add the signal to the analyst_signals list
     state["data"]["analyst_signals"][agent_id] = technical_analysis
-
     progress.update_status(agent_id, None, "Done")
 
-    return {
-        "messages": state["messages"] + [message],
-        "data": data,
-    }
-
-
-def calculate_trend_signals(prices_df):
-    """
-    Advanced trend following strategy using multiple timeframes and indicators
-    """
-    # Calculate EMAs for multiple timeframes
-    ema_8 = calculate_ema(prices_df, 8)
-    ema_21 = calculate_ema(prices_df, 21)
-    ema_55 = calculate_ema(prices_df, 55)
-
-    # Calculate ADX for trend strength
-    adx = calculate_adx(prices_df, 14)
-
-    # Determine trend direction and strength
-    short_trend = ema_8 > ema_21
-    medium_trend = ema_21 > ema_55
-
-    # Combine signals with confidence weighting
-    trend_strength = adx["adx"].iloc[-1] / 100.0
-
-    if short_trend.iloc[-1] and medium_trend.iloc[-1]:
-        signal = "bullish"
-        confidence = trend_strength
-    elif not short_trend.iloc[-1] and not medium_trend.iloc[-1]:
-        signal = "bearish"
-        confidence = trend_strength
-    else:
-        signal = "neutral"
-        confidence = 0.5
-
-    return {
-        "signal": signal,
-        "confidence": confidence,
-        "metrics": {
-            "adx": safe_float(adx["adx"].iloc[-1]),
-            "trend_strength": safe_float(trend_strength),
-        },
-    }
-
-
-def calculate_mean_reversion_signals(prices_df):
-    """
-    Mean reversion strategy using statistical measures and Bollinger Bands
-    """
-    # Calculate z-score of price relative to moving average
-    ma_50 = prices_df["close"].rolling(window=50).mean()
-    std_50 = prices_df["close"].rolling(window=50).std()
-    z_score = (prices_df["close"] - ma_50) / std_50
-
-    # Calculate Bollinger Bands
-    bb_upper, bb_lower = calculate_bollinger_bands(prices_df)
-
-    # Calculate RSI with multiple timeframes
-    rsi_14 = calculate_rsi(prices_df, 14)
-    rsi_28 = calculate_rsi(prices_df, 28)
-
-    # Mean reversion signals
-    price_vs_bb = (prices_df["close"].iloc[-1] - bb_lower.iloc[-1]) / (bb_upper.iloc[-1] - bb_lower.iloc[-1])
-
-    # Combine signals
-    if z_score.iloc[-1] < -2 and price_vs_bb < 0.2:
-        signal = "bullish"
-        confidence = min(abs(z_score.iloc[-1]) / 4, 1.0)
-    elif z_score.iloc[-1] > 2 and price_vs_bb > 0.8:
-        signal = "bearish"
-        confidence = min(abs(z_score.iloc[-1]) / 4, 1.0)
-    else:
-        signal = "neutral"
-        confidence = 0.5
-
-    return {
-        "signal": signal,
-        "confidence": confidence,
-        "metrics": {
-            "z_score": safe_float(z_score.iloc[-1]),
-            "price_vs_bb": safe_float(price_vs_bb),
-            "rsi_14": safe_float(rsi_14.iloc[-1]),
-            "rsi_28": safe_float(rsi_28.iloc[-1]),
-        },
-    }
-
-
-def calculate_momentum_signals(prices_df):
-    """
-    Multi-factor momentum strategy
-    """
-    # Price momentum
-    returns = prices_df["close"].pct_change()
-    mom_1m = returns.rolling(21).sum()
-    mom_3m = returns.rolling(63).sum()
-    mom_6m = returns.rolling(126).sum()
-
-    # Volume momentum
-    volume_ma = prices_df["volume"].rolling(21).mean()
-    volume_momentum = prices_df["volume"] / volume_ma
-
-    # Relative strength
-    # (would compare to market/sector in real implementation)
-
-    # Calculate momentum score
-    momentum_score = (0.4 * mom_1m + 0.3 * mom_3m + 0.3 * mom_6m).iloc[-1]
-
-    # Volume confirmation
-    volume_confirmation = volume_momentum.iloc[-1] > 1.0
-
-    if momentum_score > 0.05 and volume_confirmation:
-        signal = "bullish"
-        confidence = min(abs(momentum_score) * 5, 1.0)
-    elif momentum_score < -0.05 and volume_confirmation:
-        signal = "bearish"
-        confidence = min(abs(momentum_score) * 5, 1.0)
-    else:
-        signal = "neutral"
-        confidence = 0.5
-
-    return {
-        "signal": signal,
-        "confidence": confidence,
-        "metrics": {
-            "momentum_1m": safe_float(mom_1m.iloc[-1]),
-            "momentum_3m": safe_float(mom_3m.iloc[-1]),
-            "momentum_6m": safe_float(mom_6m.iloc[-1]),
-            "volume_momentum": safe_float(volume_momentum.iloc[-1]),
-        },
-    }
-
-
-def calculate_volatility_signals(prices_df):
-    """
-    Volatility-based trading strategy
-    """
-    # Calculate various volatility metrics
-    returns = prices_df["close"].pct_change()
-
-    # Historical volatility
-    hist_vol = returns.rolling(21).std() * math.sqrt(252)
-
-    # Volatility regime detection
-    vol_ma = hist_vol.rolling(63).mean()
-    vol_regime = hist_vol / vol_ma
-
-    # Volatility mean reversion
-    vol_z_score = (hist_vol - vol_ma) / hist_vol.rolling(63).std()
-
-    # ATR ratio
-    atr = calculate_atr(prices_df)
-    atr_ratio = atr / prices_df["close"]
-
-    # Generate signal based on volatility regime
-    current_vol_regime = vol_regime.iloc[-1]
-    vol_z = vol_z_score.iloc[-1]
-
-    if current_vol_regime < 0.8 and vol_z < -1:
-        signal = "bullish"  # Low vol regime, potential for expansion
-        confidence = min(abs(vol_z) / 3, 1.0)
-    elif current_vol_regime > 1.2 and vol_z > 1:
-        signal = "bearish"  # High vol regime, potential for contraction
-        confidence = min(abs(vol_z) / 3, 1.0)
-    else:
-        signal = "neutral"
-        confidence = 0.5
-
-    return {
-        "signal": signal,
-        "confidence": confidence,
-        "metrics": {
-            "historical_volatility": safe_float(hist_vol.iloc[-1]),
-            "volatility_regime": safe_float(current_vol_regime),
-            "volatility_z_score": safe_float(vol_z),
-            "atr_ratio": safe_float(atr_ratio.iloc[-1]),
-        },
-    }
-
-
-def calculate_stat_arb_signals(prices_df):
-    """
-    Statistical arbitrage signals based on price action analysis
-    """
-    # Calculate price distribution statistics
-    returns = prices_df["close"].pct_change()
-
-    # Skewness and kurtosis
-    skew = returns.rolling(63).skew()
-    kurt = returns.rolling(63).kurt()
-
-    # Test for mean reversion using Hurst exponent
-    hurst = calculate_hurst_exponent(prices_df["close"])
-
-    # Correlation analysis
-    # (would include correlation with related securities in real implementation)
-
-    # Generate signal based on statistical properties
-    if hurst < 0.4 and skew.iloc[-1] > 1:
-        signal = "bullish"
-        confidence = (0.5 - hurst) * 2
-    elif hurst < 0.4 and skew.iloc[-1] < -1:
-        signal = "bearish"
-        confidence = (0.5 - hurst) * 2
-    else:
-        signal = "neutral"
-        confidence = 0.5
-
-    return {
-        "signal": signal,
-        "confidence": confidence,
-        "metrics": {
-            "hurst_exponent": safe_float(hurst),
-            "skewness": safe_float(skew.iloc[-1]),
-            "kurtosis": safe_float(kurt.iloc[-1]),
-        },
-    }
-
-
-def weighted_signal_combination(signals, weights):
-    """
-    Combines multiple trading signals using a weighted approach
-    """
-    # Convert signals to numeric values
-    signal_values = {"bullish": 1, "neutral": 0, "bearish": -1}
-
-    weighted_sum = 0
-    total_confidence = 0
-
-    for strategy, signal in signals.items():
-        numeric_signal = signal_values[signal["signal"]]
-        weight = weights[strategy]
-        confidence = signal["confidence"]
-
-        weighted_sum += numeric_signal * weight * confidence
-        total_confidence += weight * confidence
-
-    # Normalize the weighted sum
-    if total_confidence > 0:
-        final_score = weighted_sum / total_confidence
-    else:
-        final_score = 0
-
-    # Convert back to signal
-    if final_score > 0.2:
-        signal = "bullish"
-    elif final_score < -0.2:
-        signal = "bearish"
-    else:
-        signal = "neutral"
-
-    return {"signal": signal, "confidence": abs(final_score)}
-
-
-def normalize_pandas(obj):
-    """Convert pandas Series/DataFrames to primitive Python types"""
-    if isinstance(obj, pd.Series):
-        return obj.tolist()
-    elif isinstance(obj, pd.DataFrame):
-        return obj.to_dict("records")
-    elif isinstance(obj, dict):
-        return {k: normalize_pandas(v) for k, v in obj.items()}
-    elif isinstance(obj, (list, tuple)):
-        return [normalize_pandas(item) for item in obj]
-    return obj
-
-
-def calculate_rsi(prices_df: pd.DataFrame, period: int = 14) -> pd.Series:
-    delta = prices_df["close"].diff()
-    gain = (delta.where(delta > 0, 0)).fillna(0)
-    loss = (-delta.where(delta < 0, 0)).fillna(0)
-    avg_gain = gain.rolling(window=period).mean()
-    avg_loss = loss.rolling(window=period).mean()
-    rs = avg_gain / avg_loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi
-
-
-def calculate_bollinger_bands(prices_df: pd.DataFrame, window: int = 20) -> tuple[pd.Series, pd.Series]:
-    sma = prices_df["close"].rolling(window).mean()
-    std_dev = prices_df["close"].rolling(window).std()
-    upper_band = sma + (std_dev * 2)
-    lower_band = sma - (std_dev * 2)
-    return upper_band, lower_band
-
-
-def calculate_ema(df: pd.DataFrame, window: int) -> pd.Series:
-    """
-    Calculate Exponential Moving Average
-
-    Args:
-        df: DataFrame with price data
-        window: EMA period
-
-    Returns:
-        pd.Series: EMA values
-    """
-    return df["close"].ewm(span=window, adjust=False).mean()
-
-
-def calculate_adx(df: pd.DataFrame, period: int = 14) -> pd.DataFrame:
-    """
-    Calculate Average Directional Index (ADX)
-
-    Args:
-        df: DataFrame with OHLC data
-        period: Period for calculations
-
-    Returns:
-        DataFrame with ADX values
-    """
-    # Calculate True Range
-    df["high_low"] = df["high"] - df["low"]
-    df["high_close"] = abs(df["high"] - df["close"].shift())
-    df["low_close"] = abs(df["low"] - df["close"].shift())
-    df["tr"] = df[["high_low", "high_close", "low_close"]].max(axis=1)
-
-    # Calculate Directional Movement
-    df["up_move"] = df["high"] - df["high"].shift()
-    df["down_move"] = df["low"].shift() - df["low"]
-
-    df["plus_dm"] = np.where((df["up_move"] > df["down_move"]) & (df["up_move"] > 0), df["up_move"], 0)
-    df["minus_dm"] = np.where((df["down_move"] > df["up_move"]) & (df["down_move"] > 0), df["down_move"], 0)
-
-    # Calculate ADX
-    df["+di"] = 100 * (df["plus_dm"].ewm(span=period).mean() / df["tr"].ewm(span=period).mean())
-    df["-di"] = 100 * (df["minus_dm"].ewm(span=period).mean() / df["tr"].ewm(span=period).mean())
-    df["dx"] = 100 * abs(df["+di"] - df["-di"]) / (df["+di"] + df["-di"])
-    df["adx"] = df["dx"].ewm(span=period).mean()
-
-    return df[["adx", "+di", "-di"]]
-
-
-def calculate_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """
-    Calculate Average True Range
-
-    Args:
-        df: DataFrame with OHLC data
-        period: Period for ATR calculation
-
-    Returns:
-        pd.Series: ATR values
-    """
-    high_low = df["high"] - df["low"]
-    high_close = abs(df["high"] - df["close"].shift())
-    low_close = abs(df["low"] - df["close"].shift())
-
-    ranges = pd.concat([high_low, high_close, low_close], axis=1)
-    true_range = ranges.max(axis=1)
-
-    return true_range.rolling(period).mean()
-
-
-def calculate_hurst_exponent(price_series: pd.Series, max_lag: int = 20) -> float:
-    """
-    Calculate Hurst Exponent to determine long-term memory of time series
-    H < 0.5: Mean reverting series
-    H = 0.5: Random walk
-    H > 0.5: Trending series
-
-    Args:
-        price_series: Array-like price data
-        max_lag: Maximum lag for R/S calculation
-
-    Returns:
-        float: Hurst exponent
-    """
-    lags = range(2, max_lag)
-    # Add small epsilon to avoid log(0)
-    tau = [max(1e-8, np.sqrt(np.std(np.subtract(price_series[lag:], price_series[:-lag])))) for lag in lags]
-
-    # Return the Hurst exponent from linear fit
-    try:
-        reg = np.polyfit(np.log(lags), np.log(tau), 1)
-        return reg[0]  # Hurst exponent is the slope
-    except (ValueError, RuntimeWarning):
-        # Return 0.5 (random walk) if calculation fails
-        return 0.5
+    return {"messages": [message], "data": data}

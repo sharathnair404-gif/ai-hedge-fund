@@ -89,7 +89,7 @@ def create_mock_state(
     start = (
         datetime.strptime(start_date, "%Y-%m-%d")
         if start_date
-        else end - timedelta(days=90)
+        else end - timedelta(days=365)
     )
 
     metadata = {

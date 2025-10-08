@@ -212,7 +212,7 @@ def resolve_dates(start_date: str | None, end_date: str | None, *, default_month
     if start_date:
         final_start = start_date
     else:
-        months = default_months_back if default_months_back is not None else 3
+        months = default_months_back if default_months_back is not None else 12
         end_date_obj = datetime.strptime(final_end, "%Y-%m-%d")
         final_start = (end_date_obj - relativedelta(months=months)).strftime("%Y-%m-%d")
     return final_start, final_end
